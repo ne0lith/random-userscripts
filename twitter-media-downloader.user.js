@@ -1,11 +1,12 @@
 // ==UserScript==
 // @name        Twitter Media Downloader
 // @description Save Video/Photo by One-Click.
-// @version     2.11
+// @version     2.32
 // @author      AMANE, ne0lith
 // @namespace   none
 // @match       https://x.com/*
 // @match       https://mobile.x.com/*
+// @run-at      document-start
 // @grant       GM_registerMenuCommand
 // @grant       GM_setValue
 // @grant       GM_getValue
@@ -17,6 +18,7 @@
 // @connect     video.twimg.com
 // @connect     pbs.twimg.com
 // @connect     twimg.com
+// @connect     pscp.tv
 // @compatible  Chrome
 // @compatible  Firefox
 // @compatible  Helium
@@ -43,10 +45,34 @@ const TMD = (function () {
     return part ? part.split(/[/?#]/).shift() : null;
   }
 
+  // Quote containers: legacy UI uses data-testid, 2026 redesign uses an embedded frame (+ nested <article>).
+  const QUOTE_SEL = '[data-testid="quoteTweet"], [data-slot="embedded-tweet-frame"]';
+  function inQuote(el, article) {
+    if (el.closest('article') !== article) return true;
+    let q = el.closest(QUOTE_SEL);
+    return !!(q && article.contains(q));
+  }
+
+  // 2026 redesign: action bar is the role=group holding [data-engagement-action] buttons
+  // (media players are role=group too, so ":last-of-type" no longer works).
+  function findActionBar(article) {
+    let groups = article.querySelectorAll('[role="group"]');
+    for (let i = 0; i < groups.length; i++) {
+      if (groups[i].querySelector('[data-engagement-action]') && !inQuote(groups[i], article)) return groups[i];
+    }
+    return article.querySelector('div[role="group"]:last-of-type, ul.tweet-actions, ul.tweet-detail-actions');
+  }
+
   // Prefer the tweet's own permalink, never a nested quote / analytics link.
   function statusIdFromArticle(article) {
     if (!article) return null;
-    let time = article.querySelector('a[href*="/status/"] time') || article.querySelector('time');
+    // 2026 redesign: <div role="article" data-href="/user/status/id"><article role="none">
+    let wrap = article.parentElement;
+    if (wrap && wrap.getAttribute('role') === 'article') {
+      let id = statusIdFromHref(wrap.getAttribute('data-href'));
+      if (id && /^\d+$/.test(id)) return id;
+    }
+    let time = Array.from(article.querySelectorAll('time')).find(t => !inQuote(t, article));
     if (time) {
       let timeLink = time.closest('a[href*="/status/"]');
       let id = statusIdFromHref(timeLink && timeLink.href);
@@ -55,7 +81,7 @@ const TMD = (function () {
     let anchors = article.querySelectorAll('a[href*="/status/"]');
     for (let i = 0; i < anchors.length; i++) {
       let a = anchors[i];
-      if (a.closest('[data-testid="quoteTweet"]')) continue;
+      if (inQuote(a, article)) continue;
       let href = a.getAttribute('href') || '';
       if (/\/status\/\d+\/(analytics|likes|retweets|quotes|photo|video)/.test(href)) {
         let id = statusIdFromHref(href);
@@ -71,6 +97,209 @@ const TMD = (function () {
 
   function sanitize(text) {
     return String(text || '').replace(/([\\/|<>*?:"]|[\u200b-\u200d\u2060\ufeff]|\uD83D\uDD1E)/g, v => INVALID_CHARS[v] || '');
+  }
+
+  // ---- Hide X UI ----
+  // X serves two layouts (the 2026 redesign and the older data-testid one) and moves accounts between them,
+  // so every entry carries selectors for both.
+  // Each entry: GM key in 'hide_ui' object, settings label, settings group, CSS selectors to hide.
+  const NAV = 'nav[aria-label="Primary"] ';
+  const SIDE = '[data-testid="sidebarColumn"] '; // older layout's right column
+  // Older layout: one slot of a post's action bar. X also wraps its whole photo/video viewer in a role=group,
+  // so skip anything that holds a post or another bar, or the hide rules would blank the viewer.
+  const BAR_ITEM = '[role="group"] > div:not(.tmd-down):not([role="dialog"]):not(:has(article, [role="group"]))';
+  const HIDE_UI = [
+    {key: 'post_grok', group: 'post', label: 'Grok "Explain this post" button',
+      sel: ['[role="group"] button:has(svg[data-icon="icon-logo-grok"])', 'button[aria-label="Explain this post"]',
+        BAR_ITEM + ':has(button[aria-label="Grok actions"])', 'article button[aria-label="Grok actions"]']},
+    {key: 'post_share', group: 'post', label: 'Share button',
+      sel: ['[role="group"] [data-engagement-action="share"]', BAR_ITEM + ':has(button[aria-label="Share post"])']},
+    {key: 'nav_calls', group: 'left', label: 'Calls',
+      sel: [NAV + 'a[href="/i/calls"]', NAV + 'a[aria-label="Calls"]']},
+    {key: 'nav_grok', group: 'left', label: 'Grok',
+      sel: [NAV + 'a[href="/i/grok"]', NAV + 'a[aria-label="Grok"]']},
+    {key: 'nav_money', group: 'left', label: 'Money',
+      sel: [NAV + 'a[href="/i/money"]', NAV + 'a[aria-label="Money"]']},
+    {key: 'nav_creator', group: 'left', label: 'Creator Studio',
+      sel: [NAV + 'a[aria-label="Creator Studio"]']},
+    {key: 'nav_articles', group: 'left', label: 'Articles',
+      sel: [NAV + 'a[href^="/compose/articles"]', NAV + 'a[aria-label="Articles"]']},
+    {key: 'nav_premium', group: 'left', label: 'Premium',
+      sel: [NAV + 'a[aria-label="Premium"]', NAV + '[data-testid="premium-signup-tab"]', NAV + 'a[href^="/i/premium"]']},
+    {key: 'nav_more_settings', group: 'left', label: 'Replace \u201cMore\u201d with a Settings link',
+      sel: [NAV + 'button[aria-label="More menu items"]', NAV + 'button[data-slot="xds-menu-trigger"]:has([data-label="More"])']},
+    {key: 'float_grok', group: 'float', label: 'Floating Grok button',
+      sel: ['[data-slot="xds-dock-window"]:has([data-slot="xds-dock-launcher"] svg[data-icon="icon-logo-grok"])',
+        '[data-slot="xds-dock-launcher"][aria-label="Expand Grok"]', '[data-testid="GrokDrawer"]']},
+    {key: 'float_chat', group: 'float', label: 'Floating Chat button',
+      sel: ['[data-slot="xds-dock-window"]:has([data-slot="xds-dock-launcher"] svg[data-icon="icon-chat"])', '[data-testid="chat-drawer-root"]']},
+    {key: 'side_all', group: 'right', label: 'Entire right sidebar (including search)',
+      sel: ['aside:has(nav[aria-label="Footer"])', '[data-testid="sidebarColumn"]']},
+    {key: 'side_live', group: 'right', label: 'Live on X',
+      sel: ['aside section:has([data-fleetline-rows])']},
+    {key: 'side_wtf', group: 'right', label: 'Who to follow / You might like',
+      sel: ['aside section:has([data-who-to-follow])', SIDE + 'div:has(> div > aside[aria-label="Who to follow"])']},
+    {key: 'side_happening', group: 'right', label: 'What\u2019s happening',
+      sel: ['aside section:has(a[href="/explore"])', SIDE + 'div:has(> section)']},
+    {key: 'side_other', group: 'right', label: 'Other cards (Trending now, promos, \u2026)',
+      sel: ['aside section:not(:has([data-fleetline-rows])):not(:has([data-who-to-follow])):not(:has(a[href="/explore"]))',
+        SIDE + 'div:has(> div > aside:not([aria-label="Who to follow"]))']},
+    {key: 'side_footer', group: 'right', label: 'Footer links (Terms, Privacy, \u2026)',
+      sel: ['aside nav[aria-label="Footer"]', SIDE + 'nav[aria-label="Footer"]']}
+  ];
+
+  function getHideUI() {
+    let v = GM_getValue('hide_ui', {});
+    return v && typeof v === 'object' ? v : {};
+  }
+
+  function applyHideUI() {
+    let cfg = getHideUI();
+    let rules = HIDE_UI.filter(h => cfg[h.key]).map(h => h.sel.join(',\n') + ' {display: none !important;}');
+    let el = document.getElementById('tmd-hide-ui');
+    if (!el) {
+      el = document.createElement('style');
+      el.id = 'tmd-hide-ui';
+      (document.head || document.documentElement).appendChild(el);
+    }
+    el.textContent = rules.join('\n');
+    ensureSettingsLink();
+  }
+
+  // Compact post bar: actions grouped left, download button fills the remaining width.
+  const BAR_CSS = `
+[role="group"]:has(> [data-engagement-action]) {justify-content: flex-start !important; align-items: center !important;}
+[role="group"]:has(> [data-engagement-action]) > :not(:last-child) {flex: 0 1 74px !important; min-width: max-content !important;}
+[role="group"]:has(> [data-engagement-action]):has(button.tmd-down) {height: 34px !important; min-height: 34px !important;}
+[role="group"] > :last-child:has(> button.tmd-down) {flex: 1 1 auto !important; display: flex !important; align-items: center; justify-content: flex-start !important; min-width: 0;}
+[role="group"] button.tmd-down {flex: 1 1 auto; min-width: 108px; display: inline-flex !important; align-items: center; justify-content: center; height: 32px !important; margin: 0 8px 0 12px; border-radius: 999px; background: rgba(29,155,240,0.16); color: #1d9bf0; font: 600 13px/1 system-ui, -apple-system, sans-serif; white-space: nowrap; transition: background-color .15s, color .15s;}
+[role="group"] button.tmd-down > span {width: auto !important; min-width: 0 !important; padding: 0 !important; color: inherit !important; background: none !important;}
+[role="group"] button.tmd-down > span::before, [role="group"] button.tmd-down > span::after {content: none !important;}
+[role="group"] button.tmd-down svg {color: inherit !important;}
+[role="group"] button.tmd-down g.completed path, [role="group"] button.tmd-down g.loading > * {stroke: currentColor;}
+[role="group"] button.tmd-down::after {content: "Download"; margin-left: 7px;}
+[role="group"] button.tmd-down.loading::after {content: "Saving\\2026";}
+[role="group"] button.tmd-down.loading[data-progress]::after {content: "Saving " attr(data-progress); position: static; font: inherit;}
+[role="group"] button.tmd-down.completed {background: transparent; box-shadow: inset 0 0 0 1px rgba(113,118,123,0.45); color: #71767b;}
+[role="group"] button.tmd-down.completed::after {content: "Saved";}
+[role="group"] button.tmd-down.failed {background: rgba(244,33,46,0.16); color: #f4212e;}
+[role="group"] button.tmd-down.failed::after {content: "Retry";}
+[role="group"] button.tmd-down:not(.loading):not(.tmd-fresh):hover {background: #1d9bf0; box-shadow: none; color: #fff;}
+[role="group"] button.tmd-down.completed:not(.tmd-fresh):hover::after {content: "Again";}
+[role="dialog"] [role="group"] button.tmd-down {min-width: 44px; margin: 0;}
+[role="dialog"] [role="group"] button.tmd-down::after {content: none !important;}
+@media (max-width: 520px) {
+[role="group"] button.tmd-down {min-width: 44px; margin: 0 0 0 4px;}
+[role="group"] button.tmd-down::after {content: none !important;}
+}
+[role="group"] button.tmd-down:focus-visible {outline: 2px solid #1d9bf0; outline-offset: 2px;}
+` + `
+OLD {justify-content: flex-start !important; align-items: center !important; max-width: none !important; min-height: 32px;}
+OLD > div:not(.tmd-down) {flex: 0 0 auto !important; min-width: 40px;}
+OLD > div:not(.tmd-down):has(button[data-testid="reply"], button[data-testid$="retweet"], button[data-testid$="like"]) {min-width: 74px;}
+OLD > .tmd-down {flex: 1 1 auto !important; min-width: 108px; box-sizing: border-box; display: flex !important; flex-direction: row !important; align-items: center; justify-content: center !important; height: 32px; margin: 0 0 0 8px; border-radius: 999px; cursor: pointer; background: rgba(29,155,240,0.16); color: #1d9bf0; font: 600 13px/1 system-ui, -apple-system, sans-serif; white-space: nowrap; transition: background-color .15s, color .15s;}
+OLD > .tmd-down > div {flex: none !important; margin: 0 !important; width: auto !important;}
+OLD > .tmd-down button {pointer-events: none; color: inherit !important;}
+OLD > .tmd-down button div {color: inherit !important; background: none !important;}
+OLD > .tmd-down svg {color: inherit !important;}
+OLD > .tmd-down g.completed path, OLD > .tmd-down g.loading > * {stroke: currentColor;}
+OLD > .tmd-down::after {content: "Download"; margin-left: 7px;}
+OLD > .tmd-down.loading::after {content: "Saving\\2026";}
+OLD > .tmd-down.loading[data-progress]::after {content: "Saving " attr(data-progress); position: static; font: inherit; color: inherit;}
+OLD > .tmd-down.completed {background: transparent; box-shadow: inset 0 0 0 1px rgba(113,118,123,0.45); color: #71767b;}
+OLD > .tmd-down.completed::after {content: "Saved";}
+OLD > .tmd-down.failed {background: rgba(244,33,46,0.16); color: #f4212e;}
+OLD > .tmd-down.failed::after {content: "Retry";}
+OLD > .tmd-down:not(.loading):not(.tmd-fresh):hover {background: #1d9bf0; box-shadow: none; color: #fff;}
+OLD > .tmd-down.completed:not(.tmd-fresh):hover::after {content: "Again";}
+[role="dialog"] OLD > div:not(.tmd-down):has(button) {min-width: 40px; flex: 0 1 60px !important;}
+[role="dialog"] OLD > .tmd-down {min-width: 44px;}
+[role="dialog"] OLD > .tmd-down::after {content: none !important;}
+@media (max-width: 520px) {
+OLD > .tmd-down {min-width: 44px;}
+OLD > .tmd-down::after {content: none !important;}
+}
+`.replace(/OLD/g, 'article [role="group"]:has(> div button[data-testid="reply"])');
+
+  function applyBarUI() {
+    let el = document.getElementById('tmd-bar-ui');
+    if (!el) {
+      el = document.createElement('style');
+      el.id = 'tmd-bar-ui';
+      (document.head || document.documentElement).appendChild(el);
+    }
+    el.textContent = GM_getValue('compact_bar', true) ? BAR_CSS : '';
+  }
+
+  // Gear icon (Material Icons "settings", Apache-2.0).
+  const GEAR_PATH = 'M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58c.18-.14.23-.41.12-.61l-1.92-3.32c-.12-.22-.37-.29-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54c-.04-.24-.24-.41-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58c-.18.14-.23.41-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z';
+
+  // Our cloned link has no React wiring, and history tricks from the userscript sandbox don't reach
+  // X's router. So open X's own (hidden) More menu invisibly and click its real Settings entry.
+  async function openSettingsViaMenu() {
+    let nav = document.querySelector('nav[aria-label="Primary"]');
+    let more = nav && (nav.querySelector('button[aria-label="More menu items"]') ||
+      Array.from(nav.querySelectorAll('button[data-slot="xds-menu-trigger"]')).find(b => b.querySelector('[data-label="More"]')));
+    if (!more) { location.assign('/settings'); return; }
+    let root = document.documentElement;
+    root.classList.add('tmd-ghost-menu');
+    try {
+      more.click();
+      let item = null;
+      let t0 = Date.now();
+      while (Date.now() - t0 < 2000) {
+        item = document.querySelector('[role="menu"] a[href="/settings"]');
+        if (item) break;
+        await new Promise(r => setTimeout(r, 30));
+      }
+      if (item) item.click();
+      else location.assign('/settings');
+    } finally {
+      setTimeout(() => root.classList.remove('tmd-ghost-menu'), 400);
+    }
+  }
+
+  // Adds a "Settings" item to the left nav (cloned from a real nav link so it matches X's styling).
+  function ensureSettingsLink() {
+    let nav = document.querySelector('nav[aria-label="Primary"]');
+    if (!nav) return;
+    let link = nav.querySelector('a.tmd-nav-settings');
+    if (!getHideUI().nav_more_settings) {
+      if (link) link.remove();
+      return;
+    }
+    if (link) return;
+    let tpl = Array.from(nav.querySelectorAll('a[aria-label]')).find(a =>
+      a.querySelector('[data-label]') && !a.hasAttribute('aria-current') && a.getAttribute('data-status') !== 'active') ||
+      // Older layout: no markers, so take a plain item that has no badge and isn't the current page.
+      Array.from(nav.querySelectorAll('a[href="/i/history"], a[data-testid="AppTabBar_Profile_Link"]'))
+        .find(a => a.getAttribute('href') !== location.pathname);
+    if (!tpl) return;
+    link = tpl.cloneNode(true);
+    ['id', 'data-status', 'aria-current', 'data-testid'].forEach(a => link.removeAttribute(a));
+    link.classList.add('tmd-nav-settings');
+    link.setAttribute('href', '/settings');
+    link.setAttribute('aria-label', 'Settings and privacy');
+    link.querySelectorAll('svg').forEach(svg => {
+      svg.removeAttribute('data-icon');
+      svg.setAttribute('viewBox', '0 0 24 24');
+      svg.innerHTML = '<path d="' + GEAR_PATH + '"/>';
+    });
+    let label = link.querySelector('[data-label]') || link.querySelector('div[dir] > span');
+    if (label) {
+      if (label.hasAttribute('data-label')) label.setAttribute('data-label', 'Settings');
+      label.textContent = 'Settings';
+    }
+    link.addEventListener('click', e => {
+      if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return; // new tab etc.
+      e.preventDefault();
+      e.stopPropagation();
+      openSettingsViaMenu();
+    });
+    let more = nav.querySelector('button[aria-label="More menu items"]') ||
+      Array.from(nav.querySelectorAll('button[data-slot="xds-menu-trigger"]')).find(b => b.querySelector('[data-label="More"]'));
+    if (more && more.parentNode) more.parentNode.insertBefore(link, more);
+    else nav.appendChild(link);
   }
 
   function syncHistorySet() {
@@ -385,6 +614,272 @@ const TMD = (function () {
     return out;
   }
 
+  // ---- Broadcast replays: MPEG-TS chunks -> one ordinary MP4 (repackaged only, no re-encoding) ----
+  // push(chunk) returns that chunk's media bytes; finish() returns the MP4 header to put in front of them.
+  function createTsRemuxer(width, height) {
+    const HZ = 90000;
+    const AAC_RATES = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
+    let pmtPid = -1, vPid = -1, aPid = -1;
+    let pes = {}; // pid -> array of payload pieces
+    let out = [], outSize = 0, total = 0;
+    let sps = null, pps = null, aac = null, aacRest = null;
+    let video = {samples: [], chunks: [], last: null}, audio = {samples: [], chunks: [], last: null};
+
+    const concat = parts => {
+      let n = 0;
+      parts.forEach(p => { n += p.length; });
+      let r = new Uint8Array(n), o = 0;
+      parts.forEach(p => { r.set(p, o); o += p.length; });
+      return r;
+    };
+    const same = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
+    // 33-bit clock: undo wrap-around.
+    const unwrap = (t, track) => {
+      if (track.last !== null) {
+        while (t - track.last > 4294967296) t -= 8589934592;
+        while (t - track.last < -4294967296) t += 8589934592;
+      }
+      track.last = t;
+      return t;
+    };
+    const emit = (track, parts, sample) => {
+      let size = 0;
+      parts.forEach(p => { size += p.length; });
+      sample.size = size;
+      track.samples.push(sample);
+      let lastChunk = track.chunks[track.chunks.length - 1];
+      let pos = total + outSize;
+      if (lastChunk && lastChunk.end === pos) { lastChunk.count += 1; lastChunk.end += size; }
+      else track.chunks.push({offset: pos, count: 1, end: pos + size});
+      parts.forEach(p => out.push(p));
+      outSize += size;
+    };
+
+    const onVideo = (data, pts, dts) => {
+      let nals = [], start = -1, i = 0, n = data.length;
+      while (i + 2 < n) {
+        if (data[i + 2] > 1) { i += 3; continue; }
+        if (data[i] === 0 && data[i + 1] === 0 && data[i + 2] === 1) {
+          if (start >= 0) nals.push([start, i]);
+          i += 3;
+          start = i;
+        } else i += 1;
+      }
+      if (start >= 0) nals.push([start, n]);
+      let parts = [], key = false;
+      nals.forEach(([a, b]) => {
+        while (b > a && data[b - 1] === 0) b -= 1;
+        if (b <= a) return;
+        let nal = data.subarray(a, b), type = nal[0] & 31;
+        if (type === 9) return;
+        if (type === 7) { if (!sps) sps = nal.slice(); if (same(sps, nal)) return; }
+        if (type === 8) { if (!pps) pps = nal.slice(); if (same(pps, nal)) return; }
+        if (type === 5) key = true;
+        let len = nal.length;
+        parts.push(new Uint8Array([len >>> 24, (len >>> 16) & 255, (len >>> 8) & 255, len & 255]), nal);
+      });
+      // Nothing is decodable before the first keyframe.
+      if (!parts.length || !sps || !pps || (!key && !video.samples.length)) return;
+      let shift = pts - dts;
+      dts = unwrap(dts, video);
+      emit(video, parts, {dts: dts, cts: shift < 0 ? shift + 8589934592 : shift, key: key});
+    };
+    const onAudio = (data, pts) => {
+      if (aacRest) data = concat([aacRest, data]);
+      aacRest = null;
+      pts = unwrap(pts, audio);
+      let i = 0, k = 0;
+      while (i + 7 <= data.length) {
+        if (data[i] !== 0xff || (data[i + 1] & 0xf6) !== 0xf0) { i += 1; continue; }
+        let len = ((data[i + 3] & 3) << 11) | (data[i + 4] << 3) | (data[i + 5] >> 5);
+        let head = (data[i + 1] & 1) ? 7 : 9;
+        if (len <= head) { i += 1; continue; }
+        if (i + len > data.length) break;
+        if (!aac) {
+          let idx = (data[i + 2] >> 2) & 15;
+          aac = {type: (data[i + 2] >> 6) + 1, idx: idx, rate: AAC_RATES[idx] || 44100, ch: ((data[i + 2] & 1) << 2) | (data[i + 3] >> 6)};
+        }
+        emit(audio, [data.subarray(i + head, i + len)], {dts: pts + k * 1024 * HZ / aac.rate});
+        k += 1;
+        i += len;
+      }
+      if (i < data.length) aacRest = data.slice(i);
+    };
+    const flush = pid => {
+      let parts = pes[pid];
+      delete pes[pid];
+      if (!parts) return;
+      let d = concat(parts);
+      if (d.length < 9 || d[0] || d[1] || d[2] !== 1 || !(d[7] & 0x80)) return;
+      const ts = o => (d[o] & 14) * 536870912 + (d[o + 1] << 22) + ((d[o + 2] & 254) << 14) + (d[o + 3] << 7) + (d[o + 4] >> 1);
+      let pts = ts(9), dts = (d[7] & 0x40) ? ts(14) : pts;
+      let body = d.subarray(9 + d[8]);
+      if (pid === vPid) onVideo(body, pts, dts);
+      else onAudio(body, pts);
+    };
+
+    const push = buf => {
+      let b = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+      if (b[0] !== 0x47) throw new Error('UNSUPPORTED_STREAM');
+      for (let p = 0; p + 188 <= b.length; p += 188) {
+        if (b[p] !== 0x47) throw new Error('UNSUPPORTED_STREAM');
+        let first = !!(b[p + 1] & 0x40);
+        let pid = ((b[p + 1] & 31) << 8) | b[p + 2];
+        let af = (b[p + 3] >> 4) & 3;
+        if (!(af & 1)) continue;
+        let o = p + 4 + (af & 2 ? 1 + b[p + 4] : 0), end = p + 188;
+        if (o >= end) continue;
+        if (pid === 0 || pid === pmtPid) {
+          if (!first) continue;
+          o += 1 + b[o];
+          let stop = Math.min(end, o + 3 + (((b[o + 1] & 15) << 8) | b[o + 2]) - 4);
+          if (pid === 0) {
+            for (let q = o + 8; q + 4 <= stop; q += 4) {
+              if (b[q] || b[q + 1]) { pmtPid = ((b[q + 2] & 31) << 8) | b[q + 3]; break; }
+            }
+          } else {
+            let q = o + 12 + (((b[o + 10] & 15) << 8) | b[o + 11]);
+            for (; q + 5 <= stop; q += 5 + (((b[q + 3] & 15) << 8) | b[q + 4])) {
+              let id = ((b[q + 1] & 31) << 8) | b[q + 2];
+              if (b[q] === 0x1b && vPid < 0) vPid = id;
+              if (b[q] === 0x0f && aPid < 0) aPid = id;
+            }
+          }
+          continue;
+        }
+        if (pid !== vPid && pid !== aPid) continue;
+        if (first) { flush(pid); pes[pid] = []; }
+        if (pes[pid]) pes[pid].push(b.subarray(o, end));
+      }
+      return take();
+    };
+    const take = () => {
+      let r = concat(out);
+      total += outSize;
+      out = [];
+      outSize = 0;
+      return r;
+    };
+
+    const u32 = v => [(v >>> 24) & 255, (v >>> 16) & 255, (v >>> 8) & 255, v & 255];
+    const u16 = v => [(v >> 8) & 255, v & 255];
+    const u64 = v => u32(Math.floor(v / 4294967296)).concat(u32(v % 4294967296));
+    const box = (type, ...parts) => {
+      let body = concat(parts.map(p => p instanceof Uint8Array ? p : new Uint8Array(p)));
+      return concat([new Uint8Array(u32(body.length + 8).concat(type.split('').map(c => c.charCodeAt(0)))), body]);
+    };
+    const table = (rows, width32) => {
+      let r = new Uint8Array(rows.length * width32 * 4), dv = new DataView(r.buffer), o = 0;
+      rows.forEach(row => (width32 === 1 ? [row] : row).forEach(v => { dv.setUint32(o, v); o += 4; }));
+      return r;
+    };
+    const runs = values => {
+      let r = [];
+      values.forEach(v => {
+        let l = r[r.length - 1];
+        if (l && l[1] === v) l[0] += 1;
+        else r.push([1, v]);
+      });
+      return r;
+    };
+    // Sample durations. A backwards or >10 s jump is a stream restart, not real time: close it up.
+    const durations = (track, scale, nominal) => {
+      let s = track.samples, d = [], usual = nominal;
+      if (nominal && scale !== HZ) {
+        // Audio: fixed frame length, stretched only over real gaps.
+        let cursor = s[0].dts;
+        for (let i = 0; i < s.length; i++) {
+          let dur = nominal;
+          cursor += nominal * HZ / scale;
+          if (i + 1 < s.length) {
+            let gap = s[i + 1].dts - cursor;
+            if (gap > 10 * HZ || gap < -HZ) cursor = s[i + 1].dts;
+            else if (gap > 0.05 * HZ) { dur += Math.round(gap * scale / HZ); cursor += gap; }
+          }
+          d.push(dur);
+        }
+        return d;
+      }
+      for (let i = 0; i < s.length; i++) {
+        let dur = i + 1 < s.length ? s[i + 1].dts - s[i].dts : usual;
+        if (dur <= 0 || dur > 10 * HZ) dur = usual;
+        else usual = dur;
+        d.push(dur || 3000);
+      }
+      return d;
+    };
+    const trak = (id, track, base, scale, nominal, begin, mediaStart, isVideo, entry) => {
+      let durs = durations(track, scale, nominal);
+      let len = durs.reduce((a, v) => a + v, 0);
+      let secs = Math.round(len * HZ / scale);
+      let delay = Math.max(0, Math.round(begin));
+      let edits = (delay ? [u32(delay), u32(0xffffffff), u32(0x10000)] : []).concat([u32(secs), u32(mediaStart), u32(0x10000)]);
+      let matrix = [].concat(u32(0x10000), u32(0), u32(0), u32(0), u32(0x10000), u32(0), u32(0), u32(0), u32(0x40000000));
+      let stsc = [];
+      track.chunks.forEach((c, i) => {
+        if (!stsc.length || stsc[stsc.length - 1][1] !== c.count) stsc.push([i + 1, c.count, 1]);
+      });
+      let offsets = [];
+      track.chunks.forEach(c => { let v = base + c.offset; offsets.push([Math.floor(v / 4294967296), v % 4294967296]); });
+      let stts = runs(durs);
+      let stbl = [
+        box('stsd', u32(0), u32(1), entry),
+        box('stts', u32(0), u32(stts.length), table(stts, 2)),
+        box('stsc', u32(0), u32(stsc.length), table(stsc, 3)),
+        box('stsz', u32(0), u32(0), u32(track.samples.length), table(track.samples.map(s => s.size), 1)),
+        box('co64', u32(0), u32(offsets.length), table(offsets, 2))
+      ];
+      if (isVideo) {
+        let ctts = runs(track.samples.map(s => s.cts));
+        let keys = [];
+        track.samples.forEach((s, i) => { if (s.key) keys.push(i + 1); });
+        stbl.push(box('ctts', u32(0), u32(ctts.length), table(ctts, 2)), box('stss', u32(0), u32(keys.length), table(keys, 1)));
+      }
+      let name = isVideo ? 'vide' : 'soun';
+      return {
+        length: delay + secs,
+        data: box('trak',
+          box('tkhd', u32(3), u32(0), u32(0), u32(id), u32(0), u32(delay + secs), u32(0), u32(0), u16(0), u16(0), u16(isVideo ? 0 : 0x100), u16(0), matrix, u32(isVideo ? width * 65536 : 0), u32(isVideo ? height * 65536 : 0)),
+          box('edts', box('elst', u32(0), u32(delay ? 2 : 1), [].concat(...edits))),
+          box('mdia',
+            box('mdhd', u32(0), u32(0), u32(0), u32(scale), u32(len), u16(0x55c4), u16(0)),
+            box('hdlr', u32(0), u32(0), name.split('').map(c => c.charCodeAt(0)), u32(0), u32(0), u32(0), [0]),
+            box('minf',
+              isVideo ? box('vmhd', u32(1), u32(0), u32(0)) : box('smhd', u32(0), u32(0)),
+              box('dinf', box('dref', u32(0), u32(1), box('url ', u32(1)))),
+              box('stbl', ...stbl))))
+      };
+    };
+    const finish = () => {
+      Object.keys(pes).forEach(pid => flush(Number(pid)));
+      let tail = take();
+      if (!video.samples.length) throw new Error('UNSUPPORTED_STREAM');
+      let vStart = video.samples[0].dts + video.samples[0].cts;
+      let t0 = audio.samples.length ? Math.min(vStart, audio.samples[0].dts) : vStart;
+      let avc1 = box('avc1', u32(0), u16(0), u16(1), u32(0), u32(0), u32(0), u32(0), u16(width), u16(height), u32(0x480000), u32(0x480000), u32(0), u16(1), new Uint8Array(32), u16(24), u16(0xffff),
+        box('avcC', [1, sps[1], sps[2], sps[3], 0xff, 0xe1], u16(sps.length), sps, [1], u16(pps.length), pps));
+      let mp4a = null;
+      if (audio.samples.length) {
+        let asc = [(aac.type << 3) | (aac.idx >> 1), ((aac.idx & 1) << 7) | (aac.ch << 3)];
+        let esds = [3, 25, 0, 1, 0, 4, 17, 0x40, 0x15, 0, 0, 0].concat(u32(0), u32(0), [5, 2], asc, [6, 1, 2]);
+        mp4a = box('mp4a', u32(0), u16(0), u16(1), u32(0), u32(0), u16(aac.ch || 2), u16(16), u32(0), u32(aac.rate * 65536), box('esds', u32(0), esds));
+      }
+      const ftyp = box('ftyp', 'isom'.split('').map(c => c.charCodeAt(0)), u32(512), 'isomiso2avc1mp41'.split('').map(c => c.charCodeAt(0)));
+      const moov = base => {
+        let tracks = [trak(1, video, base, HZ, 0, vStart - t0, video.samples[0].cts, true, avc1)];
+        if (mp4a) tracks.push(trak(2, audio, base, aac.rate, 1024, audio.samples[0].dts - t0, 0, false, mp4a));
+        let matrix = [].concat(u32(0x10000), u32(0), u32(0), u32(0), u32(0x10000), u32(0), u32(0), u32(0), u32(0x40000000));
+        return box('moov',
+          box('mvhd', u32(0), u32(0), u32(0), u32(HZ), u32(Math.max(...tracks.map(t => t.length))), u32(0x10000), u16(0x100), u16(0), u32(0), u32(0), matrix, new Uint8Array(24), u32(3)),
+          ...tracks.map(t => t.data));
+      };
+      let base = ftyp.length + moov(0).length + 16;
+      let mdat = new Uint8Array(u32(1).concat('mdat'.split('').map(c => c.charCodeAt(0)), u64(total + 16)));
+      return {head: concat([ftyp, moov(base), mdat]), tail: tail};
+    };
+    return {push: push, finish: finish};
+  }
+
   function isRetryableError(err, attempt) {
     let m = String(err && err.message || err || '');
     if (/TIMEOUT|NETWORK|HTTP_429|HTTP_408|HTTP_5\d\d/i.test(m)) return true;
@@ -394,6 +889,12 @@ const TMD = (function () {
   }
 
   // Soft/rate-limit failures to re-queue forever in persist mode (not deleted/missing).
+  function broadcastIdFromUrls(tweet) {
+    let urls = tweet && tweet.entities && tweet.entities.urls;
+    let hit = (Array.isArray(urls) ? urls : []).map(u => String(u && u.expanded_url || '').match(/\/i\/broadcasts\/(\w+)/)).find(Boolean);
+    return hit ? hit[1] : '';
+  }
+
   function isPersistRequeueError(err) {
     let m = String(err && err.message || err || '');
     return /TIMEOUT|NETWORK|HTTP_429|HTTP_408|HTTP_5\d\d/i.test(m);
@@ -598,6 +1099,15 @@ const TMD = (function () {
     return ((Number(id) / 1e15) * Math.PI).toString(36).replace(/(0+|\.)/g, '');
   }
 
+  // 2026 redesign: media grid cells are <div role="listitem">, primaryColumn testid is gone.
+  const GRID_ITEM_SEL = 'li[role="listitem"], div[role="listitem"]';
+  const GRID_LINK_SEL = 'li[role="listitem"] a[href*="/status/"], div[role="listitem"] a[href*="/status/"]';
+  function primaryColumn() {
+    return document.querySelector('[data-testid="primaryColumn"]') ||
+      document.querySelector('main[role="main"]') ||
+      document.querySelector('main');
+  }
+
   function isMediaPage() {
     return /^\/[^/]+\/media\/?$/.test(location.pathname);
   }
@@ -609,7 +1119,7 @@ const TMD = (function () {
 
   // Grid = old media mosaic (listitems). Feed = new timeline-style /media.
   function detectMediaLayout() {
-    if (document.querySelector('li[role="listitem"] a[href*="/status/"]')) return 'grid';
+    if (document.querySelector(GRID_LINK_SEL)) return 'grid';
     if (document.querySelector('article a[href*="/status/"]')) return 'feed';
     // Empty or still loading: prefer feed on modern /media (grid may return later).
     return 'feed';
@@ -618,9 +1128,17 @@ const TMD = (function () {
   function getMediaFilter() {
     try {
       let f = new URL(location.href).searchParams.get('filter');
-      if (f === 'photo' || f === 'video') return f;
+      if (f === 'photo' || f === 'video' || f === 'live') return f;
     } catch (e) { /* ignore */ }
-    // Bare /media defaults to videos on the new layout.
+    // Bare /media: 2026 redesign opens Photos, older layout opened Videos. Ask the page.
+    let tab = document.querySelector('[role="tab"][aria-selected="true"][aria-haspopup="menu"]');
+    let label = ((tab && tab.textContent) || '').trim().toLowerCase();
+    if (/^photo/.test(label)) return 'photo';
+    if (/^video/.test(label)) return 'video';
+    if (/^live/.test(label)) return 'live';
+    if (/^photos by /i.test(document.title)) return 'photo';
+    if (/^videos by /i.test(document.title)) return 'video';
+    if (/^(\(\d+\) )?livestreams by /i.test(document.title)) return 'live';
     return 'video';
   }
 
@@ -639,6 +1157,22 @@ const TMD = (function () {
   }
 
   return {
+    // Runs at document-start: hide CSS goes in before X paints anything (no flash on refresh).
+    earlyHide: function () {
+      applyHideUI();
+      applyBarUI();
+      // Settings link must wait for X's nav; watch from the start instead of after init's async setup.
+      let pending = false;
+      new MutationObserver(() => {
+        if (pending) return;
+        pending = true;
+        requestAnimationFrame(() => { pending = false; ensureSettingsLink(); });
+      }).observe(document.documentElement, {childList: true, subtree: true});
+      try {
+        GM_addValueChangeListener('hide_ui', () => applyHideUI());
+        GM_addValueChangeListener('compact_bar', () => applyBarUI());
+      } catch (e) { /* ignore */ }
+    },
     init: async function () {
       await this.downloader.refreshLimits();
       lang = this.language.en;
@@ -655,6 +1189,7 @@ const TMD = (function () {
       syncHistorySet();
       show_sensitive = GM_getValue('show_sensitive', false);
       document.head.insertAdjacentHTML('beforeend', '<style>' + this.css + (show_sensitive ? this.css_ss : '') + '</style>');
+      applyHideUI();
       let self = this;
       let observer = new MutationObserver(ms => {
         ms.forEach(m => m.addedNodes.forEach(node => {
@@ -669,31 +1204,101 @@ const TMD = (function () {
             detectPending = [];
             nodes.forEach(node => self.detect(node));
             self.bulk.ensureBar();
+            ensureSettingsLink();
           });
         }
       });
       observer.observe(document.body, {childList: true, subtree: true});
+      // Posts already in the served HTML fire no mutation, and hydration can silently drop buttons.
+      [0, 1000, 3000].forEach(ms => setTimeout(() => self.detect(document.body), ms));
       this.bulk.ensureBar();
       GM_registerMenuCommand(lang.bulk.menu, () => this.bulk.toggleFromMenu());
     },
     detect: function(node) {
       if (!node || node.nodeType !== 1) return;
-      let article = node.tagName === 'ARTICLE' && node || node.tagName === 'DIV' && (node.querySelector('article') || node.closest('article'));
-      if (article) this.addButtonTo(article);
+      let articles = new Set();
+      if (node.tagName === 'ARTICLE') articles.add(node);
+      else {
+        let up = node.closest('article');
+        if (up) articles.add(up);
+      }
+      node.querySelectorAll('article').forEach(a => articles.add(a));
+      articles.forEach(a => this.addButtonTo(a));
+      let quotes = new Set(node.querySelectorAll(QUOTE_SEL));
+      let quoteUp = node.closest(QUOTE_SEL);
+      if (quoteUp) quotes.add(quoteUp);
+      quotes.forEach(q => this.addButtonToQuote(q));
       let listitems = [];
-      if (node.tagName === 'LI' && node.getAttribute('role') === 'listitem') {
+      if (node.matches(GRID_ITEM_SEL)) {
         listitems.push(node);
       } else {
-        let closest = node.closest('li[role="listitem"]');
+        let closest = node.closest(GRID_ITEM_SEL);
         if (closest) listitems.push(closest);
       }
-      node.querySelectorAll('li[role="listitem"]').forEach(li => {
+      node.querySelectorAll(GRID_ITEM_SEL).forEach(li => {
         if (listitems.indexOf(li) < 0) listitems.push(li);
       });
       if (listitems.length) this.addButtonToMedia(listitems);
     },
+    // Quoted post with media: its own button, keyed to the ORIGINAL post's id, so the file name,
+    // history and "Saved" state all belong to the original author rather than whoever quoted it.
+    addButtonToQuote: function (frame) {
+      let link = frame.querySelector('a[href*="/status/"]');
+      let href = frame.getAttribute('data-href') || (link && link.getAttribute('href')) || '';
+      let m = href.match(/([A-Za-z0-9_]+)\/status\/(\d+)/);
+      let old = frame.querySelector('.tmd-quote');
+      if (old && m && old.dataset.statusId === m[2]) return;
+      if (old) frame.querySelectorAll('.tmd-down').forEach(b => b.remove());
+      if (!m) return;
+      if (!frame.querySelector('a[href*="/photo/"], video, [role="group"][aria-label="Video"], img[src*="pbs.twimg.com/media/"], ' +
+        'img[src*="video_thumb"], [data-testid="tweetPhoto"], [data-testid="videoPlayer"], a[href*="/i/broadcasts/"]')) return;
+      let status_id = m[2];
+      let is_exist = historyHas(status_id);
+      let btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'tmd-down tmd-quote';
+      btn.innerHTML = '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">' + this.svg + '</svg>';
+      btn.dataset.statusId = status_id;
+      btn.dataset.user = '@' + m[1];
+      btn.setAttribute('aria-label', lang.download + ' @' + m[1]);
+      this.status(btn, is_exist ? 'completed' : 'download', is_exist ? lang.completed : lang.download);
+      btn.onclick = e => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.click(btn, status_id, is_exist);
+      };
+      // The quote box is itself a link; Enter/Space on the button must not open it.
+      btn.onkeydown = e => e.stopPropagation();
+      frame.appendChild(btn);
+      this.addImageButtons(Array.from(frame.querySelectorAll('a[href*="/status/' + status_id + '/photo/"]')), status_id, is_exist);
+    },
+    addImageButtons: function (imgs, status_id, is_exist) {
+      if (imgs.length < 2) return;
+      imgs.forEach(img => {
+        let index = img.href.split('/status/').pop().split('/').pop();
+        let btn_img = document.createElement('div');
+        btn_img.innerHTML = overlayButtonHtml(this.svg);
+        btn_img.classList.add('tmd-down', 'tmd-img');
+        btn_img.dataset.statusId = status_id;
+        this.status(btn_img, 'download');
+        img.parentNode.appendChild(btn_img);
+        btn_img.onclick = e => {
+          e.preventDefault();
+          e.stopPropagation();
+          this.click(btn_img, status_id, is_exist, index);
+        };
+      });
+    },
     addButtonTo: function (article) {
-      if (article.dataset.detected) return;
+      if (article.dataset.detected === 'skip') return;
+      if (article.dataset.detected) {
+        if (Array.from(article.querySelectorAll('.tmd-down:not(.tmd-img)')).some(b => !inQuote(b, article))) return;
+        // X rebuilt the action bar (page hydration) and dropped our button: put it back, a few times at most.
+        let tries = Number(article.dataset.tmdRetries || 0);
+        if (tries >= 5) return;
+        article.dataset.tmdRetries = String(tries + 1);
+        article.querySelectorAll('.tmd-img').forEach(b => { if (!inQuote(b, article)) b.remove(); });
+      }
       let lightbox = location.pathname.match(/\/status\/(\d+)\/(photo|video)\/(\d+)/);
       let pathStatus = location.pathname.match(/\/status\/(\d+)/);
       let inLightboxDialog = !!(lightbox && article.closest('[role="dialog"], [aria-modal="true"]'));
@@ -707,13 +1312,18 @@ const TMD = (function () {
         'div[aria-labelledby]>div:first-child>div[role="button"][tabindex="0"]', //for audio (experimental)
         '[data-testid="tweetPhoto"]',
         '[data-testid="videoPlayer"]',
-        '[data-testid="videoComponent"]'
+        '[data-testid="videoComponent"]',
+        'video', // 2026 redesign
+        'div[role="group"][aria-label="Video"]',
+        'img[src*="pbs.twimg.com/media/"]',
+        'img[src*="video_thumb"]',
+        'a[href*="/i/broadcasts/"]' // old livestream posts: just a link, no embedded player
       ];
       // Ignore media that only lives inside a quoted tweet (deleted quote, etc.).
       let mediaNodes = article.querySelectorAll(media_selector.join(','));
       let media = null;
       for (let i = 0; i < mediaNodes.length; i++) {
-        if (!mediaNodes[i].closest('[data-testid="quoteTweet"]')) {
+        if (!inQuote(mediaNodes[i], article)) {
           media = mediaNodes[i];
           break;
         }
@@ -723,7 +1333,7 @@ const TMD = (function () {
       if (pathStatus) {
         if (inLightboxDialog) {
           if (status_id && status_id !== pathStatus[1]) {
-            article.dataset.detected = 'true';
+            article.dataset.detected = 'skip';
             return;
           }
           status_id = pathStatus[1];
@@ -731,7 +1341,7 @@ const TMD = (function () {
           status_id = pathStatus[1];
         }
       }
-        let btn_group = article.querySelector('div[role="group"]:last-of-type, ul.tweet-actions, ul.tweet-detail-actions');
+      let btn_group = findActionBar(article);
       // Photo/video lightbox: player is often outside the article; actions/share still live here.
       if (!media && lightbox && status_id === lightbox[1]) {
         media = btn_group || article.querySelector('div[role="group"]');
@@ -739,26 +1349,38 @@ const TMD = (function () {
       if (!media) {
         // Lightbox side panel may mount before actions exist; retry on later mutations.
         if (inLightboxDialog) return;
-        article.dataset.detected = 'true';
+        // Don't lock the post out: the redesign can mount media after the article/action bar,
+        // and later mutations inside the article re-run this check.
         return;
       }
       if (!status_id) status_id = pathStatus && pathStatus[1];
       if (!status_id) {
         if (inLightboxDialog) return;
-        article.dataset.detected = 'true';
+        article.dataset.detected = 'skip';
         return;
       }
       if (!btn_group) {
         if (inLightboxDialog) return;
         return;
       }
-      let btn_share = Array.from(btn_group.querySelectorAll(':scope>div>div, li.tweet-action-item>a, li.tweet-detail-action-item>a')).pop();
-      if (!btn_share) {
-        if (inLightboxDialog) return;
-        return;
+      let btn_share = btn_group.querySelector('[data-engagement-action="share"]');
+      let btn_down;
+      if (btn_share) {
+        // 2026 redesign: clone the share <button> itself and strip its menu wiring.
+        btn_down = btn_share.cloneNode(true);
+        ['data-engagement-action', 'aria-haspopup', 'aria-expanded', 'data-slot', 'aria-controls', 'id', 'data-base-ui-tooltip-trigger'].forEach(a => btn_down.removeAttribute(a));
+        btn_down.setAttribute('aria-label', lang.download);
+        btn_down.style.cursor = 'pointer';
+      } else {
+        btn_share = Array.from(btn_group.querySelectorAll(':scope>div>div, li.tweet-action-item>a, li.tweet-detail-action-item>a')).pop();
+        if (!btn_share) return;
+        btn_share = btn_share.parentNode;
+        btn_down = btn_share.cloneNode(true);
+        btn_down.querySelectorAll('button').forEach(b => {
+          b.setAttribute('aria-label', lang.download);
+          ['aria-haspopup', 'aria-expanded', 'data-testid'].forEach(a => b.removeAttribute(a));
+        });
       }
-      btn_share = btn_share.parentNode;
-        let btn_down = btn_share.cloneNode(true);
       let btn_el = btn_down.querySelector('button');
       if (btn_el) btn_el.removeAttribute('disabled');
         if (is_tweetdeck) {
@@ -773,34 +1395,28 @@ const TMD = (function () {
         this.status(btn_down, 'tmd-down');
         this.status(btn_down, is_exist ? 'completed' : 'download', is_exist ? lang.completed : lang.download);
       btn_down.dataset.statusId = status_id;
-        btn_group.insertBefore(btn_down, btn_share.nextSibling);
-        btn_down.onclick = () => this.click(btn_down, status_id, is_exist);
+      btn_share.parentNode.insertBefore(btn_down, btn_share.nextSibling);
+      btn_down.onclick = e => {
+        // Redesigned posts are clickable containers; don't let the click open the tweet.
+        e.preventDefault();
+        e.stopPropagation();
+        this.click(btn_down, status_id, is_exist);
+      };
       article.dataset.detected = 'true';
         if (show_sensitive) {
           let btn_show = article.querySelector('div[aria-labelledby] div[role="button"][tabindex="0"]:not([data-testid]) > div[dir] > span > span');
           if (btn_show) btn_show.click();
       }
-      let imgs = article.querySelectorAll('a[href*="/photo/"]');
-      if (imgs.length > 1) {
-        imgs.forEach(img => {
-          let index = img.href.split('/status/').pop().split('/').pop();
-          let btn_img = document.createElement('div');
-          btn_img.innerHTML = overlayButtonHtml(this.svg);
-          btn_img.classList.add('tmd-down', 'tmd-img');
-          btn_img.dataset.statusId = status_id;
-          this.status(btn_img, 'download');
-          img.parentNode.appendChild(btn_img);
-          btn_img.onclick = e => {
-            e.preventDefault();
-            this.click(btn_img, status_id, is_exist, index);
-          };
-        });
-      }
+      // Own photos only: a quoted picture must never be paired with this post's id.
+      let imgs = Array.from(article.querySelectorAll('a[href*="/photo/"]')).filter(a => !inQuote(a, article));
+      this.addImageButtons(imgs, status_id, is_exist);
     },
     addButtonToMedia: function(listitems) {
       listitems.forEach(li => {
         try {
         if (li.dataset.detected) return;
+          // div[role=listitem] is generic in the redesign; only media-grid cells, never lists inside a tweet.
+          if (li.closest('article')) return;
           let status_link = li.querySelector('a[href*="/status/"]');
           if (!status_link) return;
           let status_id = statusIdFromHref(status_link.href);
@@ -831,8 +1447,9 @@ const TMD = (function () {
         this.status(btn, 'completed', title);
       });
       // Fallback for buttons created before data-status-id existed / edge cases.
-      document.querySelectorAll('li[role="listitem"] a[href*="/status/' + status_id + '"]').forEach(a => {
-        let li = a.closest('li[role="listitem"]');
+      let sel = 'a[href*="/status/' + status_id + '"]';
+      document.querySelectorAll('li[role="listitem"] ' + sel + ', div[role="listitem"] ' + sel).forEach(a => {
+        let li = a.closest(GRID_ITEM_SEL);
         let btn = li && li.querySelector('.tmd-down');
         if (btn) {
           btn.dataset.statusId = status_id;
@@ -871,6 +1488,213 @@ const TMD = (function () {
       if (!files.length) throw new Error('MEDIA_NOT_FOUND');
       return files;
     },
+    // Live broadcasts are a link card (or, on old posts, just a link), not attached media.
+    // Returns {key, id, name, width, height} or null.
+    broadcastFromPost: async function (card, tweet, info, out, authorId) {
+      let legacy = card && card.legacy;
+      let list = legacy && /(^|:)broadcast$/.test(legacy.name || '') && Array.isArray(legacy.binding_values) ? legacy.binding_values : [];
+      const val = key => {
+        let b = list.find(x => x && x.key === key);
+        return b && b.value && b.value.string_value || '';
+      };
+      let id = val('broadcast_id') || broadcastIdFromUrls(tweet);
+      let key = val('broadcast_media_key');
+      if (!id && !key) return null;
+      let width = Number(val('broadcast_width')) || 0, height = Number(val('broadcast_height')) || 0;
+      let ownerId = val('broadcaster_twitter_id'), owner = val('broadcaster_username'), ownerName = val('broadcaster_display_name');
+      if (id && (!key || !ownerId)) {
+        try {
+          let b = await this.fetchBroadcastInfo(id);
+          key = key || b.media_key || '';
+          ownerId = b.twitter_user_id || ownerId;
+          owner = b.twitter_username || owner;
+          ownerName = b.user_display_name || ownerName;
+          width = width || Number(b.width) || 0;
+          height = height || Number(b.height) || 0;
+        } catch (e) {
+          console.warn('[TMD] broadcast info', id, e);
+        }
+      }
+      // A post can link to someone else's stream: name the file after whoever streamed it. Compare account ids,
+      // not names: X keeps the handle from the day of the stream, which may since have changed.
+      if (owner && ownerId && authorId && String(ownerId) !== String(authorId)) {
+        info = Object.assign({}, info, {'user-id': owner, 'user-name': sanitize(ownerName || owner)});
+      }
+      let fake = 'https://pscp.tv/' + (id || info['status-id']) + '.mp4';
+      let file = this.buildMediaFiles([{type: 'video', video_info: {variants: [{content_type: 'video/mp4', url: fake, bitrate: 1}]}}], info, out)[0];
+      return {key: key, id: id, name: file.name, width: width, height: height};
+    },
+    apiHeaders: function () {
+      return {
+        authorization: 'Bearer AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA',
+        'x-twitter-active-user': 'yes',
+        'x-twitter-auth-type': 'OAuth2Session',
+        'x-csrf-token': this.getCookie('ct0')
+      };
+    },
+    // Details of one broadcast (X ignores lists of ids here): {media_key, twitter_user_id, available_for_replay, ...}
+    fetchBroadcastInfo: async function (id) {
+      let r = await fetch(`https://${host}/i/api/1.1/broadcasts/show.json?ids=${encodeURIComponent(id)}`, {headers: this.apiHeaders()});
+      if (!r.ok) throw new Error('HTTP_' + r.status);
+      return (((await r.json()) || {}).broadcasts || {})[id] || {};
+    },
+    searchPage: async function (query, cursor) {
+      const names = ['rweb_video_screen_enabled', 'rweb_cashtags_enabled', 'responsive_web_jetfuel_supplementary_frame_enabled',
+        'profile_label_improvements_pcf_label_in_post_enabled', 'responsive_web_profile_redirect_enabled', 'rweb_tipjar_consumption_enabled',
+        'verified_phone_label_enabled', 'creator_subscriptions_tweet_preview_api_enabled', 'responsive_web_graphql_timeline_navigation_enabled',
+        'premium_content_api_read_enabled', 'communities_web_enable_tweet_community_results_fetch', 'c9s_tweet_anatomy_moderator_badge_enabled',
+        'articles_preview_enabled', 'responsive_web_edit_tweet_api_enabled', 'view_counts_everywhere_api_enabled',
+        'longform_notetweets_consumption_enabled', 'freedom_of_speech_not_reach_fetch_enabled', 'standardized_nudges_misinfo'];
+      let features = {};
+      names.forEach(n => { features[n] = true; });
+      let variables = {rawQuery: query, count: 20, querySource: 'typed_query', product: 'Latest'};
+      if (cursor) variables.cursor = cursor;
+      const ask = id => fetch(`https://${host}/i/api/graphql/${id}/SearchTimeline`, {
+        method: 'POST',
+        headers: Object.assign({'content-type': 'application/json'}, this.apiHeaders()),
+        body: JSON.stringify({variables: variables, features: features, queryId: id})
+      });
+      let r = await ask(await GM_getValue('search_query_id', 'sWZ1gDRWJeyq091NSuyu8A'));
+      if (r.status === 404 || r.status === 400) {
+        // X renames this endpoint now and then; its current id is in the page's own scripts.
+        let srcs = Array.from(document.querySelectorAll('script[src*="abs.twimg.com"]')).map(x => x.src);
+        for (let i = 0; i < srcs.length; i++) {
+          let text = await fetch(srcs[i]).then(x => x.text()).catch(() => '');
+          let m = text.match(/queryId:"([\w-]+)",operationName:"SearchTimeline"/);
+          if (!m) continue;
+          r = await ask(m[1]);
+          if (r.ok) await GM_setValue('search_query_id', m[1]);
+          break;
+        }
+      }
+      if (!r.ok) throw new Error('HTTP_' + r.status);
+      return await r.json();
+    },
+    // Lists an account's livestreams through search (same posts as Media > Livestreams).
+    // Returns the post ids whose broadcast belongs to this account and can be replayed.
+    listBroadcasts: async function (user, shouldStop) {
+      let found = new Map(); // post id -> {bid, author}
+      let cursor = null;
+      for (let page = 0; page < 50 && !(shouldStop && shouldStop()); page++) {
+        if (page) await humanPause(400, 900);
+        let json = await this.searchPage('from:' + user + ' url:"i/broadcasts"', cursor);
+        let before = found.size, next = null;
+        const walk = o => {
+          if (!o || typeof o !== 'object') return;
+          if (o.cursorType === 'Bottom' && o.value) next = o.value;
+          if (o.rest_id && o.legacy && o.legacy.created_at && o.legacy.full_text !== undefined) {
+            let bid = broadcastIdFromUrls(o.legacy);
+            if (bid) found.set(o.rest_id, {bid: bid, author: o.legacy.user_id_str});
+          }
+          Object.keys(o).forEach(k => walk(o[k]));
+        };
+        walk(json);
+        if (found.size === before || !next || next === cursor) break;
+        cursor = next;
+      }
+      let used = new Set(), keep = [];
+      for (let [post, item] of found) {
+        if (shouldStop && shouldStop()) break;
+        if (used.has(item.bid)) continue; // same broadcast posted twice
+        used.add(item.bid);
+        let b = await this.fetchBroadcastInfo(item.bid).catch(() => ({})); // unknown: keep it and let the download decide
+        if (b.twitter_user_id && item.author && String(b.twitter_user_id) !== String(item.author)) continue;
+        if (b.available_for_replay === false) continue;
+        keep.push(post);
+      }
+      return keep;
+    },
+    fetchStream: async function (url, as) {
+      let last;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        if (attempt) await sleep(1000 * Math.pow(2, attempt - 1));
+        let ctrl = new AbortController();
+        let cancel = bgTimeout(() => ctrl.abort(), 60000);
+        try {
+          let r = await fetch(url, {signal: ctrl.signal, credentials: 'omit'});
+          if (!r.ok) throw new Error('HTTP_' + r.status);
+          return as === 'text' ? await r.text() : new Uint8Array(await r.arrayBuffer());
+        } catch (e) {
+          last = e;
+          if (/HTTP_40[134]/.test(e && e.message)) break;
+        } finally {
+          cancel();
+        }
+      }
+      // Blocked or failing in the page: one try through the userscript manager.
+      try {
+        let buf = new Uint8Array(await this.fetchBuffer(url));
+        return as === 'text' ? new TextDecoder().decode(buf) : buf;
+      } catch (e) {
+        throw last || e;
+      }
+    },
+    downloadBroadcast: async function (info, onProgress, shouldStop) {
+      let key = info.key, width = info.width, height = info.height;
+      if (!key) {
+        let b = await this.fetchBroadcastInfo(info.id);
+        if (!b.media_key) throw new Error('This broadcast has no replay available');
+        key = b.media_key;
+        width = Number(b.width) || 0;
+        height = Number(b.height) || 0;
+      }
+      let r = await fetch(`https://${host}/i/api/1.1/live_video_stream/status/${encodeURIComponent(key)}?client=web&use_syndication_guest_id=false&cookie_set_host=${host}`, {headers: this.apiHeaders()});
+      let source = r.ok ? ((await r.json()) || {}).source : null;
+      let url = source && (source.noRedirectPlaybackUrl || source.location);
+      if (!url) throw new Error('This broadcast has no replay available');
+      const lines = t => t.split('\n').map(l => l.trim()).filter(Boolean);
+      let list = lines(await this.fetchStream(url, 'text'));
+      let best = -1, pick = null;
+      list.forEach((l, i) => {
+        if (!l.startsWith('#EXT-X-STREAM-INF')) return;
+        let bw = Number((l.match(/[:,]BANDWIDTH=(\d+)/) || [])[1] || 0);
+        let next = list.slice(i + 1).find(x => x[0] !== '#');
+        if (!next || bw <= best) return;
+        best = bw;
+        let size = l.match(/RESOLUTION=(\d+)x(\d+)/);
+        pick = {url: new URL(next, url).href, w: size && Number(size[1]), h: size && Number(size[2])};
+      });
+      if (pick) {
+        url = pick.url;
+        if (pick.w) { width = pick.w; height = pick.h; }
+        list = lines(await this.fetchStream(url, 'text'));
+      }
+      if (list.indexOf('#EXT-X-ENDLIST') < 0) throw new Error('Still live: try again when the broadcast has ended');
+      if (list.some(l => /^#EXT-X-(MAP|BYTERANGE)/.test(l) || (/^#EXT-X-KEY/.test(l) && !/METHOD=NONE/.test(l)))) throw new Error('UNSUPPORTED_STREAM');
+      let segs = list.filter(l => l[0] !== '#').map(l => new URL(l, url).href);
+      if (!segs.length) throw new Error('This broadcast has no replay available');
+
+      let mux = createTsRemuxer(width || 720, height || 1280);
+      let parts = [], ready = new Map(), next = 0, written = 0, failed = false;
+      acquireBgKeepAlive();
+      try {
+        // Six at a time, joined strictly in order. Any missing chunk fails the whole download.
+        const worker = async () => {
+          while (next < segs.length && !failed) {
+            let i = next++;
+            try {
+              if (shouldStop && shouldStop()) throw new Error('ABORTED');
+              ready.set(i, await this.fetchStream(segs[i], 'bytes'));
+              while (ready.has(written)) {
+                let data = ready.get(written);
+                ready.delete(written);
+                written += 1;
+                parts.push(new Blob([mux.push(data)]));
+              }
+            } catch (e) {
+              failed = true;
+              throw e;
+            }
+            if (onProgress) onProgress(Math.floor(written * 100 / segs.length));
+          }
+        };
+        await Promise.all([1, 2, 3, 4, 5, 6].map(worker));
+        let end = mux.finish();
+        await this.saveBlob(new Blob([end.head].concat(parts, [end.tail]), {type: 'video/mp4'}), info.name, 15 * 60 * 1000);
+      } finally {
+        releaseBgKeepAlive();
+      }
+    },
     resolveFromGraphql: async function (status_id, index, out) {
       let json = await this.fetchJson(status_id);
       if (!json || !json.legacy || !json.core || !json.core.user_results || !json.core.user_results.result || !json.core.user_results.result.legacy) {
@@ -897,7 +1721,11 @@ const TMD = (function () {
           medias = null;
         }
       }
-      if (!Array.isArray(medias) || medias.length === 0) throw new Error('MEDIA_NOT_FOUND');
+      if (!Array.isArray(medias) || medias.length === 0) {
+        let err = new Error('MEDIA_NOT_FOUND');
+        err.broadcast = await this.broadcastFromPost(json.card, tweet, info, out, tweet.user_id_str || json.core.user_results.result.rest_id);
+        throw err;
+      }
       let files = this.buildMediaFiles(medias, info, out, index);
       return {status_id: status_id, user_id: user.screen_name, files: files};
     },
@@ -1006,6 +1834,10 @@ const TMD = (function () {
       return Array.from(found);
     },
     resolveFromPage: async function (status_id, index, out) {
+      // This guesses from whatever is on the page, so only trust it for the page's own post. For feed or
+      // quoted posts it could save someone else's video under the wrong name.
+      let own = location.pathname.match(/\/status\/(\d+)/);
+      if (!own || own[1] !== status_id) throw new Error('TWEET_UNAVAILABLE');
       let urls = this.collectPageMediaUrls(status_id);
       if (!urls.length) throw new Error('TWEET_UNAVAILABLE');
       // Prefer higher-res variants when path includes size hints (…/avc1/WxH/…).
@@ -1035,6 +1867,8 @@ const TMD = (function () {
       try {
         return await this.resolveFromGraphql(status_id, index, out);
       } catch (e1) {
+        // A live broadcast has no media file; the other lookups could only guess wrong.
+        if (e1 && e1.broadcast) throw e1;
         console.warn('[TMD] graphql resolve failed, trying syndication', status_id, e1 && e1.message);
         try {
           return await this.resolveFromSyndication(status_id, index, out);
@@ -1048,7 +1882,19 @@ const TMD = (function () {
       if (btn.classList.contains('loading')) return;
       this.status(btn, 'loading');
       try {
-        let resolved = await this.resolveTweetMedia(status_id, index);
+        let resolved;
+        try {
+          resolved = await this.resolveTweetMedia(status_id, index);
+        } catch (e) {
+          if (!e || !e.broadcast) throw e;
+          await this.downloadBroadcast(e.broadcast, pct => {
+            btn.dataset.progress = pct + '%';
+            btn.title = 'Downloading broadcast: ' + pct + '%';
+          });
+          this.status(btn, 'completed', lang.completed);
+          if (!is_exist) await this.markDownloaded(status_id);
+          return;
+        }
         let tasks = resolved.files.length;
         let tasks_result = [];
         resolved.files.forEach((file, i) => {
@@ -1074,13 +1920,23 @@ const TMD = (function () {
       } catch (e) {
         console.warn('[TMD] click', e);
         this.status(btn, 'failed', e && e.message ? e.message : 'ERROR');
+      } finally {
+        delete btn.dataset.progress;
       }
     },
     status: function (btn, css, title, style) {
       if (css) {
+        // Finished under the mouse: keep showing "Saved" until the pointer leaves, not the hover "Again".
+        if (css === 'completed' && btn.classList.contains('loading') && btn.matches(':hover')) {
+          btn.classList.add('tmd-fresh');
+          btn.addEventListener('mouseleave', () => btn.classList.remove('tmd-fresh'), {once: true});
+        } else if (css !== 'completed') {
+          btn.classList.remove('tmd-fresh');
+        }
         btn.classList.remove('download', 'completed', 'loading', 'failed');
         btn.classList.add(css);
       }
+      if (css === 'loading' && !title) title = 'Downloading';
       if (title) btn.title = title;
       if (style) btn.style.cssText = style;
     },
@@ -1209,6 +2065,37 @@ const TMD = (function () {
         GM_setValue('cross_tab_sync', cross_tab_input.checked);
         TabSync.refresh();
       };
+
+      let compact_bar_input = makeToggleRow(general.body, 'Compact post bar with large download button', GM_getValue('compact_bar', true));
+      compact_bar_input.onchange = () => {
+        GM_setValue('compact_bar', compact_bar_input.checked);
+        applyBarUI();
+      };
+
+      // -- Options: Hide X UI (applies instantly, no Save needed) --
+      const hideGroups = [
+        {group: 'post', title: 'Hide post buttons', key: 'tmd_sec_hide_post'},
+        {group: 'left', title: 'Hide left sidebar items', key: 'tmd_sec_hide_left'},
+        {group: 'right', title: 'Hide right sidebar', key: 'tmd_sec_hide_right'},
+        {group: 'float', title: 'Hide floating buttons', key: 'tmd_sec_hide_float'}
+      ];
+      for (let g of hideGroups) {
+        let sec = makeSection(page_options, g.title, {
+          collapsible: true,
+          open: await GM_getValue(g.key, false),
+          persistKey: g.key
+        });
+        let cfgNow = getHideUI();
+        HIDE_UI.filter(h => h.group === g.group).forEach(h => {
+          let input = makeToggleRow(sec.body, h.label, !!cfgNow[h.key]);
+          input.onchange = () => {
+            let cfg = getHideUI();
+            cfg[h.key] = input.checked;
+            GM_setValue('hide_ui', cfg);
+            applyHideUI();
+          };
+        });
+      }
 
       // -- Options: Bulk defaults --
       let bulkSec = makeSection(page_options, lang.dialog.bulk_section, {
@@ -1662,8 +2549,8 @@ const TMD = (function () {
         TabSync.release('fetch');
       }
     },
-    saveBlob: async function (blob, name) {
-      let timeoutMs = await getTimeoutMs();
+    saveBlob: async function (blob, name, minTimeoutMs) {
+      let timeoutMs = Math.max(await getTimeoutMs(), minTimeoutMs || 0);
       await TabSync.acquire('download');
       try {
         return await new Promise((resolve, reject) => {
@@ -1840,8 +2727,7 @@ const TMD = (function () {
           }
         }
         if (scopeWrap) {
-          let layout = detectMediaLayout();
-          scopeWrap.style.display = layout === 'grid' ? 'none' : '';
+          scopeWrap.style.display = canSwitchMediaFilter() ? '' : 'none';
         }
         if (!running) updateStartLabel();
       }
@@ -1859,7 +2745,7 @@ const TMD = (function () {
         if (streamInput) streamInput.checked = await GM_getValue('bulk_stream_download', true);
         if (scopeInput) {
           let scope = await GM_getValue('bulk_media_scope', 'both');
-          if (scope !== 'both' && scope !== 'video' && scope !== 'photo') scope = 'both';
+          if (['both', 'video', 'photo', 'live'].indexOf(scope) < 0) scope = 'both';
           scopeInput.value = scope;
         }
         syncOptUi();
@@ -1871,7 +2757,7 @@ const TMD = (function () {
         let limit = parseInt(limitInput && limitInput.value, 10);
         let zip = !!(zipInput && zipInput.checked);
         let scope = scopeInput && scopeInput.value;
-        if (scope !== 'both' && scope !== 'video' && scope !== 'photo') scope = 'both';
+        if (['both', 'video', 'photo', 'live'].indexOf(scope) < 0) scope = 'both';
         return {
           zip: zip,
           chunk: !!(chunkInput && chunkInput.checked),
@@ -1894,21 +2780,27 @@ const TMD = (function () {
           if (onNewId) onNewId(id);
         };
         // Grid path (legacy media mosaic) - keep for possible X revert.
-        document.querySelectorAll('li[role="listitem"] a[href*="/status/"]').forEach(a => {
+        document.querySelectorAll(GRID_LINK_SEL).forEach(a => {
           add(statusIdFromHref(a.href));
         });
         // Feed path (new /media timeline).
         document.querySelectorAll('article').forEach(article => {
+          // Quoted posts are nested articles by other people; bulk is for this account's media.
+          if (article.closest(QUOTE_SEL)) return;
           add(statusIdFromArticle(article));
         });
+      }
+
+      function canSwitchMediaFilter() {
+        return detectMediaLayout() !== 'grid' || !!document.querySelector('main [role="tab"][aria-haspopup="menu"]');
       }
 
       function getFeedScrollTargets() {
         let layout = detectMediaLayout();
         if (layout === 'grid') {
-          return document.querySelectorAll('li[role="listitem"]');
+          return document.querySelectorAll(GRID_ITEM_SEL);
         }
-        return document.querySelectorAll('[data-testid="primaryColumn"] article, main[role="main"] article, article');
+        return document.querySelectorAll('[data-testid="primaryColumn"] article, main article, article');
       }
 
       async function downloadOneLoose(status_id, timeoutSec) {
@@ -1980,10 +2872,10 @@ const TMD = (function () {
             bestDelta = delta;
           }
         };
-        consider(document.querySelector('[data-testid="primaryColumn"]'));
+        consider(primaryColumn());
         consider(document.querySelector('main[role="main"]'));
         consider(document.querySelector('main'));
-        let item = document.querySelector('li[role="listitem"]') || document.querySelector('article');
+        let item = document.querySelector(GRID_ITEM_SEL) || document.querySelector('article');
         if (item) {
           let p = item.parentElement;
           while (p && p !== document.body) {
@@ -2032,20 +2924,32 @@ const TMD = (function () {
         return getScrollTop(root) + getClientHeight(root) >= getScrollHeight(root) - pad;
       }
 
+      // Only X's own list loader counts. Never our bulk bar (it is a role=progressbar too, which used to
+      // make every streaming run look like it was still loading) nor players inside posts.
       function isLoadingMore() {
-        return !!(
-          document.querySelector('[role="progressbar"]') ||
-          document.querySelector('[data-testid="primaryColumn"] svg[aria-label*="Loading" i]') ||
-          document.querySelector('[data-testid="primaryColumn"] svg[aria-label*="Laden" i]')
-        );
+        let col = primaryColumn();
+        if (!col) return false;
+        let els = col.querySelectorAll(
+          '[role="progressbar"], [role="status"][aria-label="Loading"], [role="status"][aria-busy="true"], ' +
+          '[role="status"] svg.animate-spin, svg[aria-label*="Loading" i], svg[aria-label*="Laden" i]');
+        for (let i = 0; i < els.length; i++) {
+          if (!els[i].closest('[aria-hidden="true"]:not(svg), article, aside, [class*="tmd-"]')) return true;
+        }
+        return false;
       }
 
       // X timeline hard-stop (rate limit / fetch fail): "Something went wrong. Try reloading." + Retry.
       // Do not click Retry - treat as end of this collect pass.
       function isFeedLoadError() {
-        let col = document.querySelector('[data-testid="primaryColumn"]');
+        let col = primaryColumn();
         if (!col) return false;
-        let text = (col.innerText || col.textContent || '');
+        // Redesign: <div role="alert">Something went wrong</div> + Retry button.
+        let alerts = col.querySelectorAll('[role="alert"]');
+        for (let i = 0; i < alerts.length; i++) {
+          if (/something went wrong/i.test(alerts[i].textContent || '')) return true;
+        }
+        // textContent, not innerText: this runs every tick and innerText forces a full layout.
+        let text = col.textContent || '';
         if (!/something went wrong/i.test(text)) return false;
         if (/try reloading/i.test(text)) return true;
         let controls = col.querySelectorAll('button, [role="button"]');
@@ -2056,11 +2960,33 @@ const TMD = (function () {
         return false;
       }
 
+      // Empty videos/photos tab: "@user hasn’t posted videos" / "Once they do, their photos will show up here."
+      function isEmptyMediaFeed() {
+        let col = primaryColumn();
+        if (!col) return false;
+        if (col.querySelector('article a[href*="/status/"]') ||
+            col.querySelector(GRID_LINK_SEL)) {
+          return false;
+        }
+        if (col.querySelector('[data-testid="emptyState"]')) return true;
+        let text = col.innerText || col.textContent || '';
+        if (/hasn[’']t posted(?:\s+any)?\s+(videos|photos|media)\b/i.test(text)) return true;
+        if (/once they do,?\s+their\s+(videos|photos|media)\s+will show up here/i.test(text)) return true;
+        if (/you haven[’']t posted(?:\s+any)?\s+(videos|photos|media)\b/i.test(text)) return true;
+        return false;
+      }
+
+      function collectPassHardStop() {
+        if (isFeedLoadError()) return 'error';
+        if (isEmptyMediaFeed()) return 'empty';
+        return null;
+      }
+
       function findMediaFilterMenuItem(filter) {
         let labels = filter === 'photo'
           ? ['photos', 'photo', 'bilder', 'fotos', 'images']
           : ['videos', 'video'];
-        let items = document.querySelectorAll('[role="menuitem"], [role="option"]');
+        let items = document.querySelectorAll('[role="menuitem"], [role="menuitemradio"], [role="option"]');
         for (let i = 0; i < items.length; i++) {
           let el = items[i];
           let t = (el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
@@ -2073,7 +2999,13 @@ const TMD = (function () {
       // Profile tab is labeled "Media" until first visit; on /media it becomes
       // "Videos"/"Photos" with aria-haspopup=menu (Videos + Photos menuitems).
       function findMediaFilterTab() {
-        let col = document.querySelector('[data-testid="primaryColumn"]') || document;
+        let col = primaryColumn() || document;
+        // Redesign: <button role="tab" aria-haspopup="menu"> with no href and doubled text ("PhotosPhotos").
+        let menuTabs = col.querySelectorAll('[role="tab"][aria-haspopup="menu"]');
+        for (let i = 0; i < menuTabs.length; i++) {
+          let t = (menuTabs[i].textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+          if (/^(media|videos|photos|video|photo|livestreams)/.test(t)) return menuTabs[i];
+        }
         let tabs = col.querySelectorAll('a[role="tab"][href*="/media"]');
         for (let i = 0; i < tabs.length; i++) {
           let tab = tabs[i];
@@ -2119,22 +3051,22 @@ const TMD = (function () {
       async function waitForMediaContent(timeoutMs) {
         let deadline = Date.now() + (timeoutMs || 15000);
         while (!abort && Date.now() < deadline) {
-          if (document.querySelector('li[role="listitem"] a[href*="/status/"]') ||
+          if (document.querySelector(GRID_LINK_SEL) ||
               document.querySelector('article a[href*="/status/"]')) {
             await sleep(jitter(380));
             return true;
           }
           // Empty feed still counts once the column has settled (spinner gone).
-          if (!isLoadingMore() && document.querySelector('[data-testid="primaryColumn"]')) {
+          if (!isLoadingMore() && primaryColumn()) {
             await sleep(jitter(280));
             if (!isLoadingMore()) return true;
           }
           await sleep(200);
         }
         return !!(
-          document.querySelector('li[role="listitem"]') ||
+          document.querySelector(GRID_ITEM_SEL) ||
           document.querySelector('article') ||
-          document.querySelector('[data-testid="primaryColumn"]')
+          primaryColumn()
         );
       }
 
@@ -2190,147 +3122,97 @@ const TMD = (function () {
         return out;
       }
 
+      // End of list = sitting at the bottom while X shows no loader. X keeps its loader up for the whole
+      // time a next page is pending, so its absence is the real signal; no guessing by retry count.
       async function collectIdsAuto(limit, onProgress, onNewId) {
+        const QUIET_AFTER_LOADER = 700;   // loader seen before, now gone
+        const QUIET_NO_LOADER = 2500;     // short list or slow first paint: loader never seen yet
+        const QUIET_HIDDEN = 15000;       // background tab: X may delay loading, so stay patient
+        const LOADER_STUCK = 45000;
         let seen = new Set();
         let ids = [];
         let root = getScrollRoot();
         scrollToY(root, 0);
         await sleep(jitter(320));
-        // Only "no new status IDs" counts as idle. Scroll-height jitter must not reset this.
-        // Stay patient when no loader was seen (X often pauses mid-feed). After a real
-        // loader cycle, end sooner. Feed error UI ends the pass immediately.
-        let noNewIdRounds = 0;
-        let endConfirm = 0;
-        let stableBottomHeight = -1;
-        let sawLoaderThisPass = false;
+        let sawLoader = false;
+        let quietSince = 0;
+        let quietHeight = 0;
+        let nudged = false;
+        let lastGrowth = Date.now();
+        let stillRounds = 0;
 
-        const endNeed = () => (sawLoaderThisPass ? 2 : 5);
-        const maxNoNew = () => (sawLoaderThisPass ? 8 : 14);
-
-        const noteLoader = () => {
-          if (isLoadingMore()) sawLoaderThisPass = true;
+        const endForHardStop = () => {
+          let reason = collectPassHardStop();
+          if (!reason) return false;
+          onProgress(ids.length);
+          let tmpl = reason === 'empty'
+            ? (lang.bulk.feed_empty_end || 'No {type} here - ending this pass')
+            : (lang.bulk.feed_error_end || 'Feed error - ending this pass ({n} found)');
+          let type = getMediaFilter() === 'photo' ? 'photos' : 'videos';
+          setStatus(tmpl.replace('{n}', String(ids.length)).replace('{type}', type));
+          return true;
         };
 
         while (!abort && ids.length < limit) {
           root = getScrollRoot();
-          if (isFeedLoadError()) {
-            onProgress(ids.length);
-            setStatus((lang.bulk.feed_error_end || 'Feed error - ending this pass ({n} found)')
-              .replace('{n}', String(ids.length)));
-            break;
-          }
           let before = ids.length;
           scanIds(seen, ids, onNewId);
           if (ids.length > limit) ids.length = limit;
-          onProgress(ids.length);
-          if (ids.length >= limit) break;
+          if (ids.length !== before) {
+            onProgress(ids.length);
+            quietSince = 0;
+            nudged = false;
+            lastGrowth = Date.now();
+            // Occasional dwell after a successful page, like a human pausing on the grid.
+            if (Math.random() < 0.08) await humanPause(200, 600);
+          }
+          if (ids.length >= limit || endForHardStop()) break;
 
+          let loading = isLoadingMore();
+          if (loading) sawLoader = true;
+
+          if (isNearBottom(root, 60)) {
+            let now = Date.now();
+            let h = getScrollHeight(root);
+            if (loading) {
+              quietSince = 0;
+              if (now - lastGrowth > LOADER_STUCK) break;
+            } else if (!quietSince || Math.abs(h - quietHeight) > 60) {
+              quietSince = now;
+              quietHeight = h;
+            } else {
+              let need = document.hidden ? QUIET_HIDDEN : (sawLoader ? QUIET_AFTER_LOADER : QUIET_NO_LOADER);
+              if (now - quietSince >= need) {
+                if (nudged) break;
+                // One confirm: leave the bottom and come back, in case X missed the first scroll.
+                nudged = true;
+                quietSince = 0;
+                scrollByY(root, -Math.round(getClientHeight(root) * 0.9));
+                await sleep(jitter(160));
+                scrollToY(root, getScrollHeight(root));
+              }
+            }
+            await sleep(80);
+            continue;
+          }
+
+          // Not at the bottom: go to the last post X has rendered. Everything up to it is already
+          // scanned, so a virtualized feed can't skip posts the way a jump to the bottom would.
+          quietSince = 0;
+          let top = getScrollTop(root);
           let items = getFeedScrollTargets();
           let last = items[items.length - 1];
-          if (last) {
+          if (last && last.getBoundingClientRect().bottom > window.innerHeight) {
             try { last.scrollIntoView({ block: 'end', inline: 'nearest' }); } catch (e) { /* ignore */ }
           }
-          let scrollMul = 1.45 + Math.random() * 0.7;
-          scrollByY(root, Math.max(getClientHeight(root) * scrollMul, randInt(1400, 2200)));
-
-          let idGrew = false;
-          let waitedForLoader = false;
-          for (let i = 0; i < 10 && !abort; i++) {
-            await sleep(jitter(220, 0.4));
-            if (isFeedLoadError()) break;
-            noteLoader();
-            scanIds(seen, ids, onNewId);
-            if (ids.length > limit) ids.length = limit;
-            if (ids.length > before) {
-              idGrew = true;
-              break;
-            }
-            if (isLoadingMore() && i < 8) {
-              waitedForLoader = true;
-              sawLoaderThisPass = true;
-              continue;
-            }
-            // Wait longer before assuming "quiet" - loader often appears late.
-            if (!isLoadingMore() && i >= 5) break;
-          }
-          if (isFeedLoadError()) {
-            onProgress(ids.length);
-            setStatus((lang.bulk.feed_error_end || 'Feed error - ending this pass ({n} found)')
-              .replace('{n}', String(ids.length)));
-            break;
-          }
-          onProgress(ids.length);
-          if (ids.length >= limit) break;
-
-          if (idGrew) {
-            noNewIdRounds = 0;
-            endConfirm = 0;
-            stableBottomHeight = -1;
-            // Occasional dwell after a successful page, like a human pausing on the grid.
-            if (Math.random() < 0.18) await humanPause(200, 700);
-            continue;
-          }
-
-          noNewIdRounds += 1;
-          scrollToY(root, getScrollHeight(root));
-          noteLoader();
-          await sleep(jitter(waitedForLoader || isLoadingMore() ? 700 : 450, 0.4));
-          if (isFeedLoadError()) {
-            onProgress(ids.length);
-            setStatus((lang.bulk.feed_error_end || 'Feed error - ending this pass ({n} found)')
-              .replace('{n}', String(ids.length)));
-            break;
-          }
-          noteLoader();
-          scanIds(seen, ids, onNewId);
-          if (ids.length > limit) ids.length = limit;
-          onProgress(ids.length);
-          if (ids.length > before) {
-            noNewIdRounds = 0;
-            endConfirm = 0;
-            stableBottomHeight = -1;
-            continue;
-          }
-
-          let atBottom = isNearBottom(root, 280);
-          let loading = isLoadingMore();
-          if (loading) sawLoaderThisPass = true;
-          let h = getScrollHeight(root);
-          if (atBottom && !loading) {
-            if (stableBottomHeight >= 0 && Math.abs(h - stableBottomHeight) < 60) {
-              endConfirm += 1;
-            } else {
-              endConfirm = 0;
-              stableBottomHeight = h;
-            }
-            // Pause between confirms so a late page can still arrive.
-            await sleep(jitter(450, 0.4));
-            if (isFeedLoadError()) {
-              onProgress(ids.length);
-              setStatus((lang.bulk.feed_error_end || 'Feed error - ending this pass ({n} found)')
-                .replace('{n}', String(ids.length)));
-              break;
-            }
-            scanIds(seen, ids, onNewId);
-            if (ids.length > before) {
-              noNewIdRounds = 0;
-              endConfirm = 0;
-              stableBottomHeight = -1;
-              onProgress(ids.length);
-              continue;
-            }
+          if (getScrollTop(root) - top < 8) {
+            // Already there: give X a beat to render more, then step on by less than a screen.
+            stillRounds += 1;
+            if (stillRounds >= 2) scrollByY(root, Math.round(getClientHeight(root) * 0.8));
           } else {
-            endConfirm = 0;
-            if (!atBottom) stableBottomHeight = -1;
+            stillRounds = 0;
           }
-
-          if (endConfirm >= endNeed()) break;
-          if (!atBottom) {
-            scrollByY(root, randInt(2400, 3600));
-            await sleep(jitter(300, 0.4));
-            continue;
-          }
-          if (noNewIdRounds >= maxNoNew()) break;
+          await sleep(jitter(140, 0.4));
         }
         return ids;
       }
@@ -2408,6 +3290,7 @@ const TMD = (function () {
                         '<option value="both"></option>' +
                         '<option value="video"></option>' +
                         '<option value="photo"></option>' +
+                        '<option value="live"></option>' +
                       '</select>' +
                     '</label>' +
                     '<label class="tmd-bulk-opt"><input type="checkbox" class="tmd-bulk-manual"> <span></span></label>' +
@@ -2514,6 +3397,8 @@ const TMD = (function () {
             if (optBoth) optBoth.textContent = lang.bulk.scope_both || 'Both';
             if (optVideo) optVideo.textContent = lang.bulk.scope_video || 'Videos';
             if (optPhoto) optPhoto.textContent = lang.bulk.scope_photo || 'Photos';
+            let optLive = scopeInput.querySelector('option[value="live"]');
+            if (optLive) optLive.textContent = 'Livestreams';
           }
           bar.querySelector('.tmd-bulk-manual + span').textContent = lang.dialog.bulk_manual_scroll;
           bar.querySelector('.tmd-bulk-stream + span').textContent = lang.dialog.bulk_stream_download;
@@ -2646,7 +3531,24 @@ const TMD = (function () {
               streamWake = null;
             };
 
+            // Livestreams: search lists the same posts as X's Media > Livestreams filter, without scrolling.
+            // Look them up first, save them last (they're big).
+            let broadcasts = [], broadcastNote = '';
+            let wantBroadcasts = opts.manual ? getMediaFilter() === 'live' : ['both', 'live'].indexOf(opts.scope || 'both') >= 0;
+            if (wantBroadcasts) {
+              setStatus('Looking for broadcasts\u2026');
+              try {
+                broadcasts = await TMD.listBroadcasts(mediaPageUser(), () => abort);
+              } catch (e) {
+                console.warn('[TMD] broadcast lookup', e);
+                broadcastNote = ' - couldn\u2019t check for broadcasts';
+              }
+              setStatus(collectStatus(0));
+            }
+            let broadcastSet = new Set(broadcasts);
+
             const onNewId = (id) => {
+              if (broadcastSet.has(id)) return;
               if (!opts.stream) return;
               if (!opts.redownload && historyHas(id)) return;
               if (streamQueued.has(id)) return;
@@ -2701,12 +3603,13 @@ const TMD = (function () {
               }, onNewId);
             };
 
-            let layout = detectMediaLayout();
             let scope = opts.scope || 'both';
             let ids = [];
 
-            if (layout === 'grid' || opts.manual) {
-              // Grid: single collect. Manual feed: current filter only (no dual-pass).
+            if (scope === 'live' && !opts.manual) {
+              // Already listed above; nothing to scroll for.
+            } else if (!canSwitchMediaFilter() || opts.manual) {
+              // Legacy grid without a filter menu: single collect. Manual feed: current filter only (no dual-pass).
               collectPass = 'current';
               ids = await runCollectOnce(limit);
             } else if (scope === 'video' || scope === 'photo') {
@@ -2746,15 +3649,18 @@ const TMD = (function () {
               }
             }
 
+            const pickBroadcasts = () => broadcasts
+              .filter(id => !opts.manual || ids.indexOf(id) >= 0) // scrolling yourself: only what you reached
+              .slice(0, Math.max(0, limit - ids.filter(id => !broadcastSet.has(id)).length))
+              .filter(id => opts.redownload || !historyHas(id));
+
             collectDone = true;
             kickStream();
 
             if (opts.stream) {
               setRunning(true, 'download');
               await streamer;
-              setStatus((abort ? lang.bulk.stopped : lang.bulk.done)
-                .replace('{n}', String(streamDone))
-                .replace('{failed}', String(streamFailed)));
+              await this.downloadBroadcasts(pickBroadcasts(), {done: streamDone, failed: streamFailed}, broadcastNote);
               return;
             }
 
@@ -2763,13 +3669,15 @@ const TMD = (function () {
               return;
             }
             setRunning(true, 'download');
-            let targets = opts.redownload ? ids.slice() : ids.filter(id => !historyHas(id));
-            if (!targets.length) {
-              setStatus(lang.bulk.nothing);
+            let targets = ids.filter(id => !broadcastSet.has(id) && (opts.redownload || !historyHas(id)));
+            let lives = pickBroadcasts();
+            if (!targets.length && !lives.length) {
+              setStatus(lang.bulk.nothing + broadcastNote);
               return;
             }
-            if (opts.zip) await this.downloadZip(targets, opts);
-            else await this.downloadLoose(targets);
+            let tally = {done: 0, failed: 0};
+            if (targets.length) tally = opts.zip ? await this.downloadZip(targets, opts) : await this.downloadLoose(targets);
+            await this.downloadBroadcasts(lives, tally, broadcastNote);
           } catch (e) {
             console.warn('[TMD] bulk', e);
             setStatus((lang.bulk.failed || 'Failed') + ': ' + (e && e.message ? e.message : 'ERROR'));
@@ -2778,6 +3686,40 @@ const TMD = (function () {
             setRunning(false);
             abort = false;
           }
+        },
+        // One at a time, always as separate MP4s (never in the ZIP): each can be hundreds of MB.
+        downloadBroadcasts: async function (targets, tally, note) {
+          let done = tally.done, failed = tally.failed;
+          for (let i = 0; i < targets.length && !abort; i++) {
+            let label = 'Broadcast ' + (i + 1) + '/' + targets.length;
+            setStatus(label + '\u2026');
+            setProgress(0, 100, 'download');
+            try {
+              await bulkHumanPace();
+              let info = null;
+              try {
+                await TMD.resolveFromGraphql(targets[i], null, String(await GM_getValue('filename', filename)).split('\n').join(''));
+              } catch (e) {
+                info = e && e.broadcast;
+                if (!info) throw e;
+              }
+              if (!info) throw new Error('MEDIA_NOT_FOUND');
+              await TMD.downloadBroadcast(info, pct => {
+                if (abort) return;
+                setStatus(label + ': ' + pct + '%');
+                setProgress(pct, 100, 'download');
+              }, () => abort);
+              await TMD.markDownloaded(targets[i]);
+              done += 1;
+            } catch (e) {
+              if (abort) break;
+              failed += 1;
+              console.warn('[TMD] bulk broadcast', targets[i], e);
+            }
+          }
+          setStatus((abort ? lang.bulk.stopped : lang.bulk.done)
+            .replace('{n}', String(done))
+            .replace('{failed}', String(failed)) + (note || ''));
         },
         downloadLoose: async function (targets) {
           let done = 0;
@@ -2822,6 +3764,7 @@ const TMD = (function () {
           setStatus((abort ? lang.bulk.stopped : lang.bulk.done)
             .replace('{n}', String(done))
             .replace('{failed}', String(failed)));
+          return {done: done, failed: failed};
         },
         downloadZip: async function (targets, opts) {
           opts = opts || readRunOptions();
@@ -3061,6 +4004,7 @@ const TMD = (function () {
           setStatus((abort ? lang.bulk.stopped : lang.bulk.done)
             .replace('{n}', String(done))
             .replace('{failed}', String(failed)));
+          return {done: done, failed: failed};
         }
       };
     })(),
@@ -3216,9 +4160,10 @@ const TMD = (function () {
           menu: 'Bulk download media page', start: 'Download all', watch: 'Watch while I scroll', download_found: 'Download {n} found', finish_scroll: 'Done scrolling ({n} found)', stop: 'Stop', need_media: 'Open a profile Media tab first.',
           hide: 'Hide', hide_title: 'Hide bulk panel', show: 'Bulk download', show_title: 'Show bulk download panel',
           more_show: 'More for this run', more_hide: 'Less options',
-          scope: 'Media', scope_both: 'Both', scope_video: 'Videos', scope_photo: 'Photos',
+          scope: 'Media', scope_both: 'Everything', scope_video: 'Videos', scope_photo: 'Photos',
           pass_videos: 'Videos… {n} found', pass_photos: 'Photos… {n} found',
           feed_error_end: 'Feed error - ending this pass ({n} found)',
+          feed_empty_end: 'No {type} here - ending this pass',
           opts_hint: 'These options apply to this run only. Defaults come from Settings.',
           opts_hint_manual: 'Scroll until you reach the bottom (or your limit). The count updates live - then click Download N found. Manual mode collects the current media filter only.',
           opts_hint_stream: 'Loose mode: downloads start as items are found while scrolling. Click Done scrolling when finished (manual), or wait for auto-scroll to end.',
@@ -3241,6 +4186,7 @@ const TMD = (function () {
       }
     },
     css: `
+html.tmd-ghost-menu [role="menu"], html.tmd-ghost-menu [role="menu"] * {opacity: 0 !important;}
 .tmd-down {margin-left: 12px; order: 99;}
 .tmd-down:hover > div > div > div > div {color: rgba(29, 161, 242, 1.0);}
 .tmd-down:hover > div > div > div > div > div {background-color: rgba(29, 161, 242, 0.1);}
@@ -3255,9 +4201,22 @@ const TMD = (function () {
 .tmd-down.tmd-media:hover > div > div {color: rgba(29, 161, 242, 1.0);}
 .tmd-down.tmd-media:not(:hover) > div > div {filter: drop-shadow(0 0 1px #000);}
 .tmd-down g {display: none;}
+.tmd-down.tmd-quote {position: relative; z-index: 2; box-sizing: border-box; display: flex; align-items: center; justify-content: center; gap: 7px; width: calc(100% - 24px); height: 32px; margin: 10px 12px 12px; padding: 0 12px; border: 0; border-radius: 999px; cursor: pointer; background: rgba(29,155,240,0.16); color: #1d9bf0; font: 600 13px/1 system-ui, -apple-system, sans-serif; white-space: nowrap; overflow: hidden; transition: background-color .15s, color .15s;}
+.tmd-down.tmd-quote svg {flex: none; color: inherit;}
+.tmd-down.tmd-quote g.completed path, .tmd-down.tmd-quote g.loading > * {stroke: currentColor;}
+.tmd-down.tmd-quote::after {content: "Download from " attr(data-user); line-height: 1.3; overflow: hidden; text-overflow: ellipsis;}
+.tmd-down.tmd-quote.loading::after {content: "Saving\\2026";}
+.tmd-down.tmd-quote.loading[data-progress]::after {content: "Saving " attr(data-progress); position: static; font: inherit;}
+.tmd-down.loading[data-progress]::after {content: attr(data-progress); position: absolute; font: 600 10px/1 system-ui, sans-serif; color: #1d9bf0;}
+.tmd-down.tmd-quote.completed {background: transparent; box-shadow: inset 0 0 0 1px rgba(113,118,123,0.45); color: #71767b;}
+.tmd-down.tmd-quote.completed::after {content: "Saved from " attr(data-user);}
+.tmd-down.tmd-quote.failed {background: rgba(244,33,46,0.16); color: #f4212e;}
+.tmd-down.tmd-quote.failed::after {content: "Retry";}
+.tmd-down.tmd-quote:not(.loading):not(.tmd-fresh):hover {background: #1d9bf0; box-shadow: none; color: #fff;}
+.tmd-down.tmd-quote.completed:not(.tmd-fresh):hover::after {content: "Download again";}
 .tmd-down.download g.download, .tmd-down.completed g.completed, .tmd-down.loading g.loading,.tmd-down.failed g.failed {display: unset;}
-.tmd-down.loading svg {animation: spin 1s linear infinite;}
-@keyframes spin {0% {transform: rotate(0deg);} 100% {transform: rotate(360deg);}}
+.tmd-down.loading g.loading {animation: tmd-spin 1s linear infinite; transform-box: view-box; transform-origin: 50% 50%;}
+@keyframes tmd-spin {0% {transform: rotate(0deg);} 100% {transform: rotate(360deg);}}
 .tmd-btn {appearance: none; border: 0; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; background: #1d9bf0; color: #fff; font: 600 14px/1.2 system-ui, -apple-system, sans-serif; padding: 8px 18px; border-radius: 999px;}
 .tmd-btn:hover {background: #1a8cd8;}
 .tmd-btn:disabled {opacity: 0.5; cursor: default;}
@@ -3340,7 +4299,7 @@ const TMD = (function () {
 .tmd-bulk-fab-icon {width: 22px; height: 22px; display: block;}
 .tmd-bulk-fab-status {display: none; position: absolute; top: 2px; right: 2px; width: 10px; height: 10px; border-radius: 50%; background: #fff; box-shadow: 0 0 0 2px #1d9bf0;}
 .tmd-bulk-fab-running {background: #1d9bf0;}
-.tmd-bulk-fab-running .tmd-bulk-fab-icon {animation: spin 1s linear infinite;}
+.tmd-bulk-fab-running .tmd-bulk-fab-icon {animation: tmd-spin 1s linear infinite;}
 .tmd-bulk-fab-running .tmd-bulk-fab-status {display: block;}
 @media (max-width: 700px) {
   .tmd-bulk-fab {right: 16px; bottom: calc(16px + 48px + 12px + 48px + 12px); width: 48px; height: 48px;}
@@ -3369,10 +4328,16 @@ li[role="listitem"]>div>div>div>div+div:last-child {display: none;}
     svg: `
 <g class="download"><path d="M3,14 v5 q0,2 2,2 h14 q2,0 2,-2 v-5 M7,10 l4,4 q1,1 2,0 l4,-4 M12,3 v11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" /></g>
 <g class="completed"><path d="M3,14 v5 q0,2 2,2 h14 q2,0 2,-2 v-5 M7,10 l3,4 q1,1 2,0 l8,-11" fill="none" stroke="#1DA1F2" stroke-width="2" stroke-linecap="round" /></g>
-<g class="loading"><circle cx="12" cy="12" r="10" fill="none" stroke="#1DA1F2" stroke-width="4" opacity="0.4" /><path d="M12,2 a10,10 0 0 1 10,10" fill="none" stroke="#1DA1F2" stroke-width="4" stroke-linecap="round" /></g>
+<g class="loading"><circle cx="12" cy="12" r="8" fill="none" stroke="#1DA1F2" stroke-width="3" opacity="0.3" /><path d="M12,4 a8,8 0 0 1 8,8" fill="none" stroke="#1DA1F2" stroke-width="3" stroke-linecap="round" /></g>
 <g class="failed"><circle cx="12" cy="12" r="11" fill="#f33" stroke="currentColor" stroke-width="2" opacity="0.8" /><path d="M14,5 a1,1 0 0 0 -4,0 l0.5,9.5 a1.5,1.5 0 0 0 3,0 z M12,17 a2,2 0 0 0 0,4 a2,2 0 0 0 0,-4" fill="#fff" stroke="none" /></g>
 `
   };
 })();
 
-TMD.init();
+TMD.earlyHide();
+// @run-at document-start: body/head don't exist yet, so the rest waits for the DOM.
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', () => TMD.init(), {once: true});
+} else {
+  TMD.init();
+}
